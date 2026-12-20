@@ -106,9 +106,10 @@ cd ..
 ### 3. Rust バックエンドの起動（単一バイナリ配信）
 ```bash
 cp .env.example .env
+# .env の ENCRYPTION_KEY に `openssl rand -hex 32` の出力を設定（未設定または例の値では起動しません）
 # sqlx::query! マクロのコンパイル時検証用 DB 初期化（初回のみ）
 mkdir -p backend/data
-sqlite3 backend/data/pdns_client.db < backend/migrations/20261217000001_initial.sql
+for f in backend/migrations/*.sql; do sqlite3 backend/data/pdns_client.db < "$f"; done
 
 cargo run -p pdns-web-backend --bin pdns-web-backend
 ```

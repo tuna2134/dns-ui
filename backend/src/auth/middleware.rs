@@ -1,13 +1,15 @@
 use axum::{
-    extract::{FromRequestParts, Request, State},
+    extract::{ConnectInfo, FromRequestParts, Request, State},
     http::{header, request::Parts, HeaderValue, Method},
     middleware::Next,
     response::Response,
 };
 use axum_extra::extract::CookieJar;
 use chrono::{Duration, Utc};
+use ipnet::IpNet;
 use std::{
     collections::HashMap,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration as StdDuration, Instant},
 };
@@ -16,7 +18,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     audit,
-    auth::session::{build_session_cookie, delete_session_by_id, hash_token, parse_rfc3339, rotate_session},
+    auth::session::{build_session_cookie, delete_session_by_id, hash_token, parse_rfc3339, renew_session_token},
     error::AppError,
     AppState,
 };
@@ -70,21 +72,44 @@ impl AuthenticatedUser {
     }
 }
 
-pub fn extract_client_meta(parts: &Parts) -> (String, String) {
-    let ip = parts
+/// Client IP is the socket peer. `X-Forwarded-For` is honoured only when the peer is a
+/// configured trusted proxy; the client is then the rightmost entry that is not itself a
+/// trusted proxy, since entries to its left are whatever the client chose to send.
+fn client_ip(parts: &Parts, trusted_proxies: &[IpNet]) -> String {
+    let Some(peer) = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_canonical())
+    else {
+        return "unknown".to_string();
+    };
+    let is_trusted = |ip: &IpAddr| trusted_proxies.iter().any(|net| net.contains(ip));
+    if !is_trusted(&peer) {
+        return peer.to_string();
+    }
+
+    let forwarded = parts
         .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            parts
-                .extensions
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map(|ci| ci.0.ip().to_string())
-        })
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut client = peer;
+    for hop in forwarded.rsplit(',') {
+        let Ok(hop) = hop.trim().parse::<IpAddr>() else {
+            break;
+        };
+        client = hop;
+        if !is_trusted(&hop) {
+            break;
+        }
+    }
+    client.to_string()
+}
+
+pub fn extract_client_meta(parts: &Parts, trusted_proxies: &[IpNet]) -> (String, String) {
+    let ip = client_ip(parts, trusted_proxies);
 
     let ua = parts
         .headers
@@ -96,6 +121,24 @@ pub fn extract_client_meta(parts: &Parts) -> (String, String) {
     (ip, ua)
 }
 
+/// Client IP and User-Agent for handlers that run before a session exists.
+pub struct ClientMeta {
+    pub ip: String,
+    pub ua: String,
+}
+
+impl FromRequestParts<AppState> for ClientMeta {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let (ip, ua) = extract_client_meta(parts, &state.config.trusted_proxies);
+        Ok(ClientMeta { ip, ua })
+    }
+}
+
 impl FromRequestParts<AppState> for AuthenticatedUser {
     type Rejection = AppError;
 
@@ -104,7 +147,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let jar = CookieJar::from_headers(&parts.headers);
-        let (ip_address, user_agent) = extract_client_meta(parts);
+        let (ip_address, user_agent) = extract_client_meta(parts, &state.config.trusted_proxies);
 
         let cookie_name = state.config.session_cookie_name();
         let raw_token = jar
@@ -120,6 +163,8 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             SELECT
                 s.id as session_id,
                 s.user_id,
+                s.token_hash,
+                s.previous_token_expires_at,
                 s.csrf_token,
                 s.ip_address as session_ip,
                 s.last_activity_at,
@@ -134,7 +179,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
                 u.mfa_enabled
             FROM sessions s
             INNER JOIN users u ON u.id = s.user_id
-            WHERE s.token_hash = ?1
+            WHERE s.token_hash = ?1 OR s.previous_token_hash = ?1
             "#,
             token_hash
         )
@@ -148,6 +193,19 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         }
 
         let now = Utc::now();
+
+        // A token replaced by periodic renewal is honoured only within its grace window
+        let via_previous_token = row.token_hash != token_hash;
+        if via_previous_token
+            && row
+                .previous_token_expires_at
+                .as_deref()
+                .and_then(parse_rfc3339)
+                .is_none_or(|exp| now > exp)
+        {
+            return Err(AppError::Unauthorized);
+        }
+
         let idle_exp = parse_rfc3339(&row.idle_expires_at).ok_or(AppError::Unauthorized)?;
         let abs_exp = parse_rfc3339(&row.absolute_expires_at).ok_or(AppError::Unauthorized)?;
 
@@ -222,20 +280,24 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
 
         // Sliding idle timeout + periodic renewal rotation (OWASP Renewal Timeout)
         let last_rotated = parse_rfc3339(&row.last_rotated_at).unwrap_or(now);
-        let needs_rotation = now.signed_duration_since(last_rotated).num_seconds()
-            >= state.config.session_renewal_interval_secs;
+        let needs_rotation = !via_previous_token
+            && now.signed_duration_since(last_rotated).num_seconds()
+                >= state.config.session_renewal_interval_secs;
 
         let new_idle_expires_at =
             (now + Duration::seconds(state.config.session_idle_timeout_secs)).to_rfc3339();
         let now_str = now.to_rfc3339();
 
-        let (csrf_token, rotated_token) = if needs_rotation {
-            let (new_raw, new_csrf) =
-                rotate_session(&state.pool, &state.config, &row.session_id, false).await?;
-            if let Some(slot) = parts.extensions.get::<RotatedCookieSlot>() {
+        let rotated_token = if needs_rotation {
+            let renewed =
+                renew_session_token(&state.pool, &state.config, &row.session_id, &token_hash)
+                    .await?;
+            if let (Some(new_raw), Some(slot)) =
+                (&renewed, parts.extensions.get::<RotatedCookieSlot>())
+            {
                 *slot.0.lock().await = Some(new_raw.clone());
             }
-            (new_csrf, Some(new_raw))
+            renewed
         } else {
             sqlx::query!(
                 r#"
@@ -249,7 +311,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             )
             .execute(&state.pool)
             .await?;
-            (row.csrf_token, None)
+            None
         };
 
         Ok(AuthenticatedUser {
@@ -261,7 +323,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
                 mfa_enabled: row.mfa_enabled,
             },
             session_id: row.session_id,
-            csrf_token,
+            csrf_token: row.csrf_token,
             last_reauth_at: row.last_reauth_at,
             idle_expires_at: new_idle_expires_at,
             absolute_expires_at: row.absolute_expires_at,
@@ -294,6 +356,16 @@ impl IpRateLimiter {
         }
         entry.push(now);
         true
+    }
+
+    /// Drops buckets with no request newer than `max_window`, so the map does not grow with
+    /// every address ever seen.
+    pub async fn prune(&self, max_window: StdDuration) {
+        let cutoff = Instant::now() - max_window;
+        self.buckets
+            .lock()
+            .await
+            .retain(|_, hits| hits.last().is_some_and(|t| *t > cutoff));
     }
 }
 
@@ -330,7 +402,15 @@ pub async fn security_headers_middleware(
         headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     }
 
-    if let Some(new_raw) = slot.0.lock().await.take() {
+    // A handler that rotated the session itself already set the live cookie; the renewal
+    // token it replaced is dead and must not be appended after it.
+    let cookie_prefix = format!("{}=", state.config.session_cookie_name());
+    let handler_set_session_cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|v| v.as_bytes().starts_with(cookie_prefix.as_bytes()));
+
+    if let Some(new_raw) = slot.0.lock().await.take().filter(|_| !handler_set_session_cookie) {
         let cookie = build_session_cookie(&state.config, new_raw);
         if let Ok(val) = HeaderValue::from_str(&cookie.to_string()) {
             headers.append(header::SET_COOKIE, val);
@@ -338,4 +418,19 @@ pub async fn security_headers_middleware(
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_rate_limiter_prune_evicts_stale_buckets() {
+        let limiter = IpRateLimiter::default();
+        assert!(limiter.check_and_record("login:198.51.100.1", 20, 60).await);
+        limiter.prune(StdDuration::from_secs(60)).await;
+        assert_eq!(limiter.buckets.lock().await.len(), 1);
+        limiter.prune(StdDuration::ZERO).await;
+        assert!(limiter.buckets.lock().await.is_empty());
+    }
 }

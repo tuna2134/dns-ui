@@ -12,7 +12,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 
 use crate::error::{AppError, AppResult};
@@ -41,6 +41,12 @@ pub const QTYPE_CAA: u16 = 257;
 
 pub const CLASS_IN: u16 = 1;
 pub const CLASS_ANY: u16 = 255;
+
+// Per-transfer bounds. A 1M-record zone is roughly 30-250 MiB on the wire
+// (plain vs. DNSSEC-signed), so real zones fit well inside these.
+const MAX_TRANSFER_RECORDS: usize = 1_000_000;
+const MAX_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TRANSFER_DURATION: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TsigConfig {
@@ -649,6 +655,7 @@ fn verify_tsig_response(
     parsed_tsig: &ParsedTsig,
     tsig_cfg: &TsigConfig,
     prior_mac: &[u8],
+    unsigned_since_prior: &[u8],
     is_first_response: bool,
 ) -> AppResult<Vec<u8>> {
     if parsed_tsig.error != 0 {
@@ -681,6 +688,7 @@ fn verify_tsig_response(
     let mut to_sign = Vec::with_capacity(prior_mac.len() + unsigned.len() + 64);
     to_sign.extend_from_slice(&(prior_mac.len() as u16).to_be_bytes());
     to_sign.extend_from_slice(prior_mac);
+    to_sign.extend_from_slice(unsigned_since_prior);
     to_sign.extend_from_slice(&unsigned);
 
     if is_first_response {
@@ -713,6 +721,71 @@ fn verify_tsig_response(
     }
 
     Ok(parsed_tsig.mac.clone())
+}
+
+/// Verifies the TSIG chain of a multi-message TCP response (RFC 8945 Section 5.3.1):
+/// the first and last messages must be signed, at most 99 in a row may be unsigned,
+/// and each MAC covers the unsigned messages sent since the previous one.
+struct TsigStream<'a> {
+    cfg: &'a TsigConfig,
+    prior_mac: Vec<u8>,
+    unsigned: Vec<u8>,
+    unsigned_count: usize,
+    first: bool,
+}
+
+impl<'a> TsigStream<'a> {
+    fn new(cfg: &'a TsigConfig, request_mac: Vec<u8>) -> Self {
+        Self {
+            cfg,
+            prior_mac: request_mac,
+            unsigned: Vec::new(),
+            unsigned_count: 0,
+            first: true,
+        }
+    }
+
+    fn verify(&mut self, raw: &[u8], tsig: Option<&ParsedTsig>) -> AppResult<()> {
+        match tsig {
+            Some(t) => {
+                self.prior_mac = verify_tsig_response(
+                    raw,
+                    t,
+                    self.cfg,
+                    &self.prior_mac,
+                    &self.unsigned,
+                    self.first,
+                )?;
+                self.unsigned.clear();
+                self.unsigned_count = 0;
+            }
+            None if self.first => {
+                return Err(AppError::DnsTransfer(
+                    "TSIG was requested but server response was unsigned".to_string(),
+                ))
+            }
+            None => {
+                self.unsigned_count += 1;
+                if self.unsigned_count > 99 {
+                    return Err(AppError::DnsTransfer(
+                        "TSIG: server sent more than 99 consecutive unsigned messages".to_string(),
+                    ));
+                }
+                self.unsigned.extend_from_slice(raw);
+            }
+        }
+        self.first = false;
+        Ok(())
+    }
+
+    fn finish(&self) -> AppResult<()> {
+        if self.unsigned_count > 0 {
+            return Err(AppError::DnsTransfer(
+                "TSIG was requested but the final message of the transfer was unsigned".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn build_axfr_query(zone: &str) -> AppResult<Vec<u8>> {
@@ -785,9 +858,43 @@ async fn send_tcp_dns_message(stream: &mut TcpStream, msg: &[u8]) -> AppResult<(
     Ok(())
 }
 
-async fn read_tcp_dns_message(stream: &mut TcpStream) -> AppResult<Option<Vec<u8>>> {
+fn read_deadline(transfer_deadline: Instant) -> tokio::time::Instant {
+    tokio::time::Instant::from_std(transfer_deadline.min(Instant::now() + Duration::from_secs(10)))
+}
+
+fn read_timeout_error(transfer_deadline: Instant, msg: &str) -> AppError {
+    if Instant::now() >= transfer_deadline {
+        AppError::DnsTransfer(format!(
+            "DNS transfer exceeded the {}-second time limit",
+            MAX_TRANSFER_DURATION.as_secs()
+        ))
+    } else {
+        AppError::DnsTransfer(msg.to_string())
+    }
+}
+
+fn check_record_limit(count: usize) -> AppResult<()> {
+    if count > MAX_TRANSFER_RECORDS {
+        return Err(AppError::DnsTransfer(format!(
+            "DNS transfer exceeded the record limit ({} records)",
+            MAX_TRANSFER_RECORDS
+        )));
+    }
+    Ok(())
+}
+
+async fn read_tcp_dns_message(
+    stream: &mut TcpStream,
+    transfer_deadline: Instant,
+    bytes_read: &mut usize,
+) -> AppResult<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
-    match timeout(Duration::from_secs(10), stream.read_exact(&mut len_buf)).await {
+    match timeout_at(
+        read_deadline(transfer_deadline),
+        stream.read_exact(&mut len_buf),
+    )
+    .await
+    {
         Ok(Ok(_)) => {}
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Ok(Err(e)) => {
@@ -797,8 +904,9 @@ async fn read_tcp_dns_message(stream: &mut TcpStream) -> AppResult<Option<Vec<u8
             )))
         }
         Err(_) => {
-            return Err(AppError::DnsTransfer(
-                "Timed out waiting for DNS transfer response".to_string(),
+            return Err(read_timeout_error(
+                transfer_deadline,
+                "Timed out waiting for DNS transfer response",
             ))
         }
     }
@@ -806,11 +914,21 @@ async fn read_tcp_dns_message(stream: &mut TcpStream) -> AppResult<Option<Vec<u8
     if msg_len == 0 {
         return Ok(None);
     }
+    *bytes_read += 2 + msg_len;
+    if *bytes_read > MAX_TRANSFER_BYTES {
+        return Err(AppError::DnsTransfer(format!(
+            "DNS transfer exceeded the size limit ({} MiB)",
+            MAX_TRANSFER_BYTES / (1024 * 1024)
+        )));
+    }
     let mut buf = vec![0u8; msg_len];
-    timeout(Duration::from_secs(10), stream.read_exact(&mut buf))
-        .await
-        .map_err(|_| AppError::DnsTransfer("Timed out reading DNS message body".to_string()))?
-        .map_err(|e| AppError::DnsTransfer(format!("TCP read body failed: {}", e)))?;
+    timeout_at(
+        read_deadline(transfer_deadline),
+        stream.read_exact(&mut buf),
+    )
+    .await
+    .map_err(|_| read_timeout_error(transfer_deadline, "Timed out reading DNS message body"))?
+    .map_err(|e| AppError::DnsTransfer(format!("TCP read body failed: {}", e)))?;
     Ok(Some(buf))
 }
 
@@ -829,10 +947,9 @@ pub async fn execute_axfr(
     };
 
     let mut query = build_axfr_query(&canonical_zone)?;
-    let mut prior_mac = if let Some(cfg) = tsig {
-        Some(sign_message_tsig(&mut query, cfg)?)
-    } else {
-        None
+    let mut tsig_stream = match tsig {
+        Some(cfg) => Some(TsigStream::new(cfg, sign_message_tsig(&mut query, cfg)?)),
+        None => None,
     };
 
     let addr = format!("{}:{}", host.trim(), port);
@@ -846,9 +963,10 @@ pub async fn execute_axfr(
     let mut records = Vec::new();
     let mut opening_soa_serial: Option<u32> = None;
     let mut messages_received = 0usize;
-    let mut tsig_verified = false;
 
-    while let Some(raw) = read_tcp_dns_message(&mut stream).await? {
+    let deadline = start + MAX_TRANSFER_DURATION;
+    let mut bytes_read = 0usize;
+    while let Some(raw) = read_tcp_dns_message(&mut stream, deadline, &mut bytes_read).await? {
         messages_received += 1;
         let parsed = parse_message(&raw)?;
 
@@ -861,22 +979,8 @@ pub async fn execute_axfr(
             )));
         }
 
-        if let (Some(cfg), Some(prev_mac)) = (tsig, prior_mac.as_deref()) {
-            if let Some(ref resp_tsig) = parsed.tsig {
-                let next_mac = verify_tsig_response(
-                    &raw,
-                    resp_tsig,
-                    cfg,
-                    prev_mac,
-                    messages_received == 1,
-                )?;
-                prior_mac = Some(next_mac);
-                tsig_verified = true;
-            } else if messages_received == 1 {
-                return Err(AppError::DnsTransfer(
-                    "TSIG was requested but server response was unsigned".to_string(),
-                ));
-            }
+        if let Some(ts) = tsig_stream.as_mut() {
+            ts.verify(&raw, parsed.tsig.as_ref())?;
         }
 
         let mut finished = false;
@@ -894,11 +998,16 @@ pub async fn execute_axfr(
             }
             records.push(rec);
         }
+        check_record_limit(records.len())?;
 
-        if finished || messages_received > 10_000 {
+        if finished {
             break;
         }
     }
+    if let Some(ts) = &tsig_stream {
+        ts.finish()?;
+    }
+    let tsig_verified = tsig_stream.is_some();
 
     if opening_soa_serial.is_none() {
         return Err(AppError::DnsTransfer(
@@ -936,10 +1045,9 @@ pub async fn execute_ixfr(
     };
 
     let mut query = build_ixfr_query(&canonical_zone, client_serial)?;
-    let mut prior_mac = if let Some(cfg) = tsig {
-        Some(sign_message_tsig(&mut query, cfg)?)
-    } else {
-        None
+    let mut tsig_stream = match tsig {
+        Some(cfg) => Some(TsigStream::new(cfg, sign_message_tsig(&mut query, cfg)?)),
+        None => None,
     };
 
     let addr = format!("{}:{}", host.trim(), port);
@@ -952,12 +1060,13 @@ pub async fn execute_ixfr(
 
     let mut raw_answers: Vec<(TransferRecord, Option<SoaData>)> = Vec::new();
     let mut messages_received = 0usize;
-    let mut tsig_verified = false;
     let mut server_serial: Option<u32> = None;
     let mut is_incremental_hint: Option<bool> = None;
     let mut soa_seen_count = 0usize;
 
-    while let Some(raw) = read_tcp_dns_message(&mut stream).await? {
+    let deadline = start + MAX_TRANSFER_DURATION;
+    let mut bytes_read = 0usize;
+    while let Some(raw) = read_tcp_dns_message(&mut stream, deadline, &mut bytes_read).await? {
         messages_received += 1;
         let parsed = parse_message(&raw)?;
 
@@ -970,22 +1079,8 @@ pub async fn execute_ixfr(
             )));
         }
 
-        if let (Some(cfg), Some(prev_mac)) = (tsig, prior_mac.as_deref()) {
-            if let Some(ref resp_tsig) = parsed.tsig {
-                let next_mac = verify_tsig_response(
-                    &raw,
-                    resp_tsig,
-                    cfg,
-                    prev_mac,
-                    messages_received == 1,
-                )?;
-                prior_mac = Some(next_mac);
-                tsig_verified = true;
-            } else if messages_received == 1 {
-                return Err(AppError::DnsTransfer(
-                    "TSIG was requested but server response was unsigned".to_string(),
-                ));
-            }
+        if let Some(ts) = tsig_stream.as_mut() {
+            ts.verify(&raw, parsed.tsig.as_ref())?;
         }
 
         let mut finished = false;
@@ -1038,15 +1133,21 @@ pub async fn execute_ixfr(
             }
         }
 
+        check_record_limit(raw_answers.len())?;
+
         // Single-message single-SOA response means zone is already up to date (RFC 1995 Section 2)
         if raw_answers.len() == 1 && server_serial.map_or(false, |s| s <= client_serial) {
             break;
         }
 
-        if finished || messages_received > 10_000 {
+        if finished {
             break;
         }
     }
+    if let Some(ts) = &tsig_stream {
+        ts.finish()?;
+    }
+    let tsig_verified = tsig_stream.is_some();
 
     let Some(srv_serial) = server_serial else {
         return Err(AppError::DnsTransfer(
@@ -1203,5 +1304,257 @@ mod tests {
         assert_eq!(mac.len(), 32);
         // ARCOUNT should be 1
         assert_eq!(u16::from_be_bytes([q[10], q[11]]), 1);
+    }
+
+    fn soa_rr(serial: u32) -> Vec<u8> {
+        let mut rd = vec![0, 0]; // mname ".", rname "."
+        for v in [serial, 0, 0, 0, 0] {
+            rd.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut rr = encode_dns_name("test.example.").unwrap();
+        rr.extend_from_slice(&QTYPE_SOA.to_be_bytes());
+        rr.extend_from_slice(&CLASS_IN.to_be_bytes());
+        rr.extend_from_slice(&0u32.to_be_bytes());
+        rr.extend_from_slice(&(rd.len() as u16).to_be_bytes());
+        rr.extend_from_slice(&rd);
+        rr
+    }
+
+    fn a_rr() -> Vec<u8> {
+        let mut rr = vec![0]; // owner "."
+        rr.extend_from_slice(&QTYPE_A.to_be_bytes());
+        rr.extend_from_slice(&CLASS_IN.to_be_bytes());
+        rr.extend_from_slice(&0u32.to_be_bytes());
+        rr.extend_from_slice(&4u16.to_be_bytes());
+        rr.extend_from_slice(&[192, 0, 2, 1]);
+        rr
+    }
+
+    /// A response with no question section, `answers` in the answer section and
+    /// `additional` (pre-encoded RRs, counted as `arcount`) after it.
+    fn response(answers: &[Vec<u8>], additional: &[u8], arcount: u16) -> Vec<u8> {
+        let mut msg = vec![0, 0, 0x84, 0x00, 0, 0];
+        msg.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg.extend_from_slice(&arcount.to_be_bytes());
+        for rr in answers {
+            msg.extend_from_slice(rr);
+        }
+        msg.extend_from_slice(additional);
+        msg
+    }
+
+    /// Plays a DNS server on localhost: reads the query, then writes each message
+    /// `next` yields until it returns None or the client hangs up.
+    async fn serve<F>(mut next: F) -> u16
+    where
+        F: FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 2];
+            stream.read_exact(&mut len).await.unwrap();
+            let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
+            stream.read_exact(&mut query).await.unwrap();
+            while let Some(msg) = next(&query) {
+                let mut framed = (msg.len() as u16).to_be_bytes().to_vec();
+                framed.extend_from_slice(&msg);
+                if stream.write_all(&framed).await.is_err() {
+                    return;
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn endless_transfer_stream_hits_byte_cap() {
+        // Opening SOA, then an endless run of ~64 KiB messages that carry no records.
+        let mut padding = vec![0]; // owner "."
+        padding.extend_from_slice(&65280u16.to_be_bytes()); // private-use type
+        padding.extend_from_slice(&CLASS_IN.to_be_bytes());
+        padding.extend_from_slice(&0u32.to_be_bytes());
+        padding.extend_from_slice(&65000u16.to_be_bytes());
+        padding.extend_from_slice(&[0u8; 65000]);
+        let mut sent_soa = false;
+        let port = serve(move |_| {
+            if !sent_soa {
+                sent_soa = true;
+                return Some(response(&[soa_rr(1)], &[], 0));
+            }
+            Some(response(&[], &padding, 1))
+        })
+        .await;
+
+        let err = execute_axfr("127.0.0.1", port, "test.example.", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("size limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oversized_transfer_hits_record_cap() {
+        let per_message = 4000;
+        let messages = MAX_TRANSFER_RECORDS / per_message + 2;
+        let batch: Vec<Vec<u8>> = (0..per_message).map(|_| a_rr()).collect();
+        for ixfr in [false, true] {
+            let batch = batch.clone();
+            let mut sent = 0;
+            let port = serve(move |_| {
+                sent += 1;
+                match sent {
+                    1 => Some(response(&[soa_rr(2)], &[], 0)),
+                    n if n <= messages => Some(response(&batch, &[], 0)),
+                    _ => None,
+                }
+            })
+            .await;
+            let err = if ixfr {
+                execute_ixfr("127.0.0.1", port, "test.example.", 1, None)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+            } else {
+                execute_axfr("127.0.0.1", port, "test.example.", None)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+            };
+            assert!(err.to_string().contains("record limit"), "{err}");
+        }
+    }
+
+    const TEST_KEY: &[u8] = b"super-secret-tsig-key-32-bytes!!";
+
+    fn test_tsig() -> TsigConfig {
+        TsigConfig {
+            name: "transfer-key.".to_string(),
+            algorithm: "hmac-sha256".to_string(),
+            secret_base64: STANDARD.encode(TEST_KEY),
+        }
+    }
+
+    /// Appends a server TSIG RR to `msg`, covering `prior` MAC and the `unsigned`
+    /// messages sent since it (RFC 8945 Section 5.3.1). Returns the new MAC.
+    fn sign_response(msg: &mut Vec<u8>, prior: &[u8], unsigned: &[u8], first: bool) -> Vec<u8> {
+        let key = encode_canonical_name("transfer-key.").unwrap();
+        let alg = encode_canonical_name("hmac-sha256.").unwrap();
+        let now = Utc::now().timestamp() as u64;
+        let mut timers = ((now >> 32) as u16).to_be_bytes().to_vec();
+        timers.extend_from_slice(&(now as u32).to_be_bytes());
+        timers.extend_from_slice(&300u16.to_be_bytes());
+
+        let mut data = (prior.len() as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(prior);
+        data.extend_from_slice(unsigned);
+        data.extend_from_slice(msg);
+        if first {
+            data.extend_from_slice(&key);
+            data.extend_from_slice(&CLASS_ANY.to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(&alg);
+            data.extend_from_slice(&timers);
+            data.extend_from_slice(&[0, 0, 0, 0]); // error, other len
+        } else {
+            data.extend_from_slice(&timers);
+        }
+        let mac = compute_tsig_mac("hmac-sha256", TEST_KEY, &data).unwrap();
+
+        let mut rdata = alg;
+        rdata.extend_from_slice(&timers);
+        rdata.extend_from_slice(&(mac.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(&mac);
+        rdata.extend_from_slice(&msg[0..2]);
+        rdata.extend_from_slice(&[0, 0, 0, 0]);
+        let arcount = u16::from_be_bytes([msg[10], msg[11]]);
+        msg[10..12].copy_from_slice(&(arcount + 1).to_be_bytes());
+        msg.extend_from_slice(&key);
+        msg.extend_from_slice(&QTYPE_TSIG.to_be_bytes());
+        msg.extend_from_slice(&CLASS_ANY.to_be_bytes());
+        msg.extend_from_slice(&0u32.to_be_bytes());
+        msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&rdata);
+        mac
+    }
+
+    /// Serves `shape` (answers, signed?) as one TSIG-chained response stream.
+    async fn serve_tsig(shape: Vec<(Vec<Vec<u8>>, bool)>) -> u16 {
+        let mut queue: Option<std::collections::VecDeque<Vec<u8>>> = None;
+        serve(move |query| {
+            let queue = queue.get_or_insert_with(|| {
+                let mut prior = parse_message(query).unwrap().tsig.unwrap().mac;
+                let mut unsigned = Vec::new();
+                let mut out = std::collections::VecDeque::new();
+                for (i, (answers, signed)) in shape.iter().enumerate() {
+                    let mut msg = response(answers, &[], 0);
+                    if *signed {
+                        prior = sign_response(&mut msg, &prior, &unsigned, i == 0);
+                        unsigned.clear();
+                    } else {
+                        unsigned.extend_from_slice(&msg);
+                    }
+                    out.push_back(msg);
+                }
+                out
+            });
+            queue.pop_front()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn tsig_chain_covers_unsigned_intermediate_messages() {
+        let shapes = [
+            vec![
+                (vec![soa_rr(2), a_rr()], true),
+                (vec![a_rr(), soa_rr(2)], true),
+            ],
+            vec![
+                (vec![soa_rr(2)], true),
+                (vec![a_rr()], false),
+                (vec![a_rr()], false),
+                (vec![a_rr(), soa_rr(2)], true),
+            ],
+        ];
+        for shape in shapes {
+            let port = serve_tsig(shape).await;
+            let res = execute_axfr("127.0.0.1", port, "test.example.", Some(&test_tsig()))
+                .await
+                .unwrap();
+            assert!(res.tsig_verified);
+        }
+    }
+
+    #[tokio::test]
+    async fn tsig_unsigned_final_message_is_rejected() {
+        let shape = vec![
+            (vec![soa_rr(2), a_rr()], true),
+            (vec![a_rr(), soa_rr(2)], false),
+        ];
+        let port = serve_tsig(shape.clone()).await;
+        let err = execute_axfr("127.0.0.1", port, "test.example.", Some(&test_tsig()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("final message"), "{err}");
+
+        let port = serve_tsig(shape).await;
+        let err = execute_ixfr("127.0.0.1", port, "test.example.", 1, Some(&test_tsig()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("final message"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tsig_more_than_99_unsigned_messages_is_rejected() {
+        let mut shape = vec![(vec![soa_rr(2)], true)];
+        shape.extend((0..100).map(|_| (vec![a_rr()], false)));
+        shape.push((vec![soa_rr(2)], true));
+        let port = serve_tsig(shape).await;
+        let err = execute_axfr("127.0.0.1", port, "test.example.", Some(&test_tsig()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsigned messages"), "{err}");
     }
 }

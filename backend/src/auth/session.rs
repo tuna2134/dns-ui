@@ -138,13 +138,15 @@ pub async fn create_session(
     })
 }
 
-/// Rotates an existing session's token & CSRF token in place (prevents session fixation & limits token lifetime).
-/// Optionally updates `last_reauth_at` when rotation happens due to step-up re-authentication.
+/// How long a token replaced by periodic renewal keeps working.
+pub const PREVIOUS_TOKEN_GRACE_SECS: i64 = 30;
+
+/// Rotates an existing session's token & CSRF token in place after step-up re-authentication
+/// or a security level change (prevents session fixation). The old token stops working at once.
 pub async fn rotate_session(
     pool: &SqlitePool,
     config: &AppConfig,
     session_id: &str,
-    mark_reauth: bool,
 ) -> AppResult<(String, String)> {
     let new_raw_token = generate_opaque_token();
     let new_token_hash = hash_token(&new_raw_token);
@@ -154,51 +156,74 @@ pub async fn rotate_session(
     let now_str = now.to_rfc3339();
     let new_idle = (now + Duration::seconds(config.session_idle_timeout_secs)).to_rfc3339();
 
-    if mark_reauth {
-        sqlx::query!(
-            r#"
-            UPDATE sessions
-            SET token_hash = ?1,
-                csrf_token = ?2,
-                last_activity_at = ?3,
-                last_rotated_at = ?4,
-                last_reauth_at = ?5,
-                idle_expires_at = ?6
-            WHERE id = ?7
-            "#,
-            new_token_hash,
-            new_csrf_token,
-            now_str,
-            now_str,
-            now_str,
-            new_idle,
-            session_id
-        )
-        .execute(pool)
-        .await?;
-    } else {
-        sqlx::query!(
-            r#"
-            UPDATE sessions
-            SET token_hash = ?1,
-                csrf_token = ?2,
-                last_activity_at = ?3,
-                last_rotated_at = ?4,
-                idle_expires_at = ?5
-            WHERE id = ?6
-            "#,
-            new_token_hash,
-            new_csrf_token,
-            now_str,
-            now_str,
-            new_idle,
-            session_id
-        )
-        .execute(pool)
-        .await?;
-    }
+    sqlx::query!(
+        r#"
+        UPDATE sessions
+        SET token_hash = ?1,
+            csrf_token = ?2,
+            last_activity_at = ?3,
+            last_rotated_at = ?4,
+            last_reauth_at = ?5,
+            idle_expires_at = ?6,
+            previous_token_hash = NULL,
+            previous_token_expires_at = NULL
+        WHERE id = ?7
+        "#,
+        new_token_hash,
+        new_csrf_token,
+        now_str,
+        now_str,
+        now_str,
+        new_idle,
+        session_id
+    )
+    .execute(pool)
+    .await?;
 
     Ok((new_raw_token, new_csrf_token))
+}
+
+/// Periodic renewal: replaces the session token but keeps the CSRF token, which the SPA only
+/// learns from response bodies. The replaced token stays valid for `PREVIOUS_TOKEN_GRACE_SECS`
+/// so concurrent requests still carrying it succeed. Returns `None` when another request
+/// already renewed this token.
+pub async fn renew_session_token(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    session_id: &str,
+    current_token_hash: &str,
+) -> AppResult<Option<String>> {
+    let new_raw_token = generate_opaque_token();
+    let new_token_hash = hash_token(&new_raw_token);
+
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let new_idle = (now + Duration::seconds(config.session_idle_timeout_secs)).to_rfc3339();
+    let grace_until = (now + Duration::seconds(PREVIOUS_TOKEN_GRACE_SECS)).to_rfc3339();
+
+    let res = sqlx::query!(
+        r#"
+        UPDATE sessions
+        SET token_hash = ?1,
+            previous_token_hash = token_hash,
+            previous_token_expires_at = ?2,
+            last_activity_at = ?3,
+            last_rotated_at = ?4,
+            idle_expires_at = ?5
+        WHERE id = ?6 AND token_hash = ?7
+        "#,
+        new_token_hash,
+        grace_until,
+        now_str,
+        now_str,
+        new_idle,
+        session_id,
+        current_token_hash
+    )
+    .execute(pool)
+    .await?;
+
+    Ok((res.rows_affected() == 1).then_some(new_raw_token))
 }
 
 pub async fn delete_session_by_id(pool: &SqlitePool, session_id: &str) -> AppResult<()> {

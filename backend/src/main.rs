@@ -24,7 +24,9 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::init_pool(&config.database_url).await?;
 
     // Background expired-session & MFA challenge reaper (runs every 5 minutes)
+    let rate_limiter = IpRateLimiter::default();
     let cleanup_pool = pool.clone();
+    let cleanup_limiter = rate_limiter.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
@@ -32,6 +34,8 @@ async fn main() -> anyhow::Result<()> {
             if let Err(err) = cleanup_expired_sessions(&cleanup_pool).await {
                 tracing::warn!(error = %err, "Expired session cleanup failed");
             }
+            // Longest limiter window used by the auth handlers is 60s
+            cleanup_limiter.prune(Duration::from_secs(60)).await;
         }
     });
 
@@ -39,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         pool,
         config,
-        rate_limiter: IpRateLimiter::default(),
+        rate_limiter,
     };
 
     let app = build_router(state);
