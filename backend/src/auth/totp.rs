@@ -58,20 +58,24 @@ pub fn compute_code(secret_base32: &str, unix_secs: i64) -> anyhow::Result<Strin
 }
 
 /// Verifies a 6-digit TOTP code with ±1 time-step (±30s) clock skew tolerance in constant time.
-pub fn verify_code(secret_base32: &str, input_code: &str) -> bool {
+/// Returns the matched time step so callers can refuse a step that was already used.
+pub fn verify_code(secret_base32: &str, input_code: &str) -> Option<i64> {
     let cleaned = input_code.trim();
     if cleaned.len() != TOTP_DIGITS as usize || !cleaned.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
 
     let now = Utc::now().timestamp();
-    let mut matched = subtle::Choice::from(0u8);
+    let mut matched_step = None;
     for step_offset in [-1i64, 0, 1] {
-        if let Ok(expected) = compute_code(secret_base32, now + step_offset * TOTP_STEP_SECS) {
-            matched |= expected.as_bytes().ct_eq(cleaned.as_bytes());
+        let at = now + step_offset * TOTP_STEP_SECS;
+        if let Ok(expected) = compute_code(secret_base32, at) {
+            if bool::from(expected.as_bytes().ct_eq(cleaned.as_bytes())) {
+                matched_step = Some(at / TOTP_STEP_SECS);
+            }
         }
     }
-    bool::from(matched)
+    matched_step
 }
 
 #[cfg(test)]
@@ -84,7 +88,8 @@ mod tests {
         let now = Utc::now().timestamp();
         let code = compute_code(&secret, now).unwrap();
         assert_eq!(code.len(), 6);
-        assert!(verify_code(&secret, &code));
-        assert!(!verify_code(&secret, "000000") || code == "000000");
+        let step = verify_code(&secret, &code).unwrap();
+        assert!((step - now / TOTP_STEP_SECS).abs() <= 1);
+        assert!(verify_code(&secret, "000000").is_none() || code == "000000");
     }
 }

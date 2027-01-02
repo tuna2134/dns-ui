@@ -95,6 +95,48 @@ pub struct TransferPolicyGroupMutationResponse {
     pub apply_result: Option<TransferPolicyApplyResult>,
 }
 
+const MAX_GROUP_ZONES: usize = 500;
+const MAX_LIST_ITEMS: usize = 64;
+const MAX_ITEM_LEN: usize = 255;
+const MAX_DESCRIPTION_CHARS: usize = 500;
+
+fn check_zone_ids(zone_ids: &[String]) -> AppResult<()> {
+    if zone_ids.len() > MAX_GROUP_ZONES || zone_ids.iter().any(|z| z.len() > MAX_ITEM_LEN) {
+        return Err(AppError::BadRequest(format!(
+            "zone_ids accepts at most {MAX_GROUP_ZONES} zones of at most {MAX_ITEM_LEN} bytes each."
+        )));
+    }
+    Ok(())
+}
+
+fn check_request_size(req: &UpsertTransferPolicyGroupRequest) -> AppResult<()> {
+    check_zone_ids(&req.zone_ids)?;
+    let lists = [
+        &req.allow_axfr_from,
+        &req.master_tsig_key_ids,
+        &req.also_notify,
+    ];
+    let scalars = [&req.slave_tsig_key_id, &req.axfr_source];
+    if lists.iter().any(|l| l.len() > MAX_LIST_ITEMS)
+        || lists
+            .iter()
+            .copied()
+            .flatten()
+            .chain(scalars)
+            .any(|v| v.len() > MAX_ITEM_LEN)
+    {
+        return Err(AppError::BadRequest(format!(
+            "Each policy list accepts at most {MAX_LIST_ITEMS} entries of at most {MAX_ITEM_LEN} bytes each."
+        )));
+    }
+    if req.description.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "description accepts at most {MAX_DESCRIPTION_CHARS} characters."
+        )));
+    }
+    Ok(())
+}
+
 fn clean_list(items: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -278,6 +320,61 @@ async fn apply_group_to_target_zones(
     }
 }
 
+fn policy_json(group: &TransferPolicyGroupDto) -> serde_json::Value {
+    serde_json::json!({
+        "zone_role": group.zone_role,
+        "allow_axfr_from": group.allow_axfr_from,
+        "master_tsig_key_ids": group.master_tsig_key_ids,
+        "also_notify": group.also_notify,
+        "ixfr_enabled": group.ixfr_enabled,
+        "slave_tsig_key_id": group.slave_tsig_key_id,
+        "axfr_source": group.axfr_source,
+    })
+}
+
+/// Applies the group and records the audit event in a task of its own: a client that
+/// disconnects mid-apply drops the handler, and must not drop the audit event with it.
+async fn apply_and_audit(
+    state: &AppState,
+    auth: &AuthenticatedUser,
+    client: PdnsClient,
+    group: TransferPolicyGroupDto,
+    targets: Vec<String>,
+) -> AppResult<TransferPolicyApplyResult> {
+    let pool = state.pool.clone();
+    let auth = auth.clone();
+    tokio::spawn(async move {
+        let apply_res = apply_group_to_target_zones(&client, &group, &targets).await;
+        audit::record_event(
+            &pool,
+            Some(&auth.user.id),
+            Some(&auth.user.username),
+            "transfer_policy_group_applied",
+            if apply_res.failed == 0 {
+                "success"
+            } else {
+                "failure"
+            },
+            &auth.ip_address,
+            &auth.user_agent,
+            Some(&group.name),
+            Some(serde_json::json!({
+                "server_id": group.server_id,
+                "group_id": group.id,
+                "policy": policy_json(&group),
+                "total": apply_res.total,
+                "succeeded": apply_res.succeeded,
+                "failed": apply_res.failed,
+                "zones": targets
+            })),
+        )
+        .await;
+        apply_res
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))
+}
+
 pub async fn list_transfer_policy_groups(
     State(state): State<AppState>,
     _auth: AuthenticatedUser,
@@ -352,6 +449,7 @@ pub async fn create_transfer_policy_group(
     Json(req): Json<UpsertTransferPolicyGroupRequest>,
 ) -> AppResult<Json<TransferPolicyGroupMutationResponse>> {
     auth.require_role_at_least("operator")?;
+    check_request_size(&req)?;
     let (_, client) = resolve_pdns_client(&state, &server_id).await?;
 
     let name = req.name.trim().to_string();
@@ -398,6 +496,7 @@ pub async fn create_transfer_policy_group(
     let also_notify_json =
         serde_json::to_string(&also_notify).unwrap_or_else(|_| "[]".to_string());
 
+    let mut tx = state.pool.begin().await?;
     sqlx::query!(
         r#"
         INSERT INTO transfer_policy_groups (
@@ -422,7 +521,7 @@ pub async fn create_transfer_policy_group(
         now,
         now
     )
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
 
     for z in &zone_ids {
@@ -435,16 +534,12 @@ pub async fn create_transfer_policy_group(
             z,
             now
         )
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
 
     let group = load_group_by_id(&state.pool, &server_id, &id).await?;
-    let apply_result = if req.apply_immediately && !group.zone_ids.is_empty() {
-        Some(apply_group_to_target_zones(&client, &group, &group.zone_ids).await)
-    } else {
-        None
-    };
 
     audit::record_event(
         &state.pool,
@@ -458,12 +553,18 @@ pub async fn create_transfer_policy_group(
         Some(serde_json::json!({
             "server_id": server_id,
             "group_id": group.id,
-            "zone_role": group.zone_role,
-            "zone_count": group.zone_ids.len(),
-            "applied": apply_result.as_ref().map(|r| serde_json::json!({"succeeded": r.succeeded, "failed": r.failed}))
+            "policy": policy_json(&group),
+            "zone_count": group.zone_ids.len()
         })),
     )
     .await;
+
+    let apply_result = if req.apply_immediately && !group.zone_ids.is_empty() {
+        let targets = group.zone_ids.clone();
+        Some(apply_and_audit(&state, &auth, client, group.clone(), targets).await?)
+    } else {
+        None
+    };
 
     Ok(Json(TransferPolicyGroupMutationResponse {
         group,
@@ -478,6 +579,7 @@ pub async fn update_transfer_policy_group(
     Json(req): Json<UpsertTransferPolicyGroupRequest>,
 ) -> AppResult<Json<TransferPolicyGroupMutationResponse>> {
     auth.require_role_at_least("operator")?;
+    check_request_size(&req)?;
     let (_, client) = resolve_pdns_client(&state, &server_id).await?;
 
     // Verify group exists
@@ -527,6 +629,7 @@ pub async fn update_transfer_policy_group(
     let also_notify_json =
         serde_json::to_string(&also_notify).unwrap_or_else(|_| "[]".to_string());
 
+    let mut tx = state.pool.begin().await?;
     sqlx::query!(
         r#"
         UPDATE transfer_policy_groups
@@ -555,14 +658,14 @@ pub async fn update_transfer_policy_group(
         group_id,
         server_id
     )
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
 
     sqlx::query!(
         "DELETE FROM transfer_policy_group_zones WHERE group_id = ?1",
         group_id
     )
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
 
     for z in &zone_ids {
@@ -575,16 +678,12 @@ pub async fn update_transfer_policy_group(
             z,
             now
         )
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
 
     let group = load_group_by_id(&state.pool, &server_id, &group_id).await?;
-    let apply_result = if req.apply_immediately && !group.zone_ids.is_empty() {
-        Some(apply_group_to_target_zones(&client, &group, &group.zone_ids).await)
-    } else {
-        None
-    };
 
     audit::record_event(
         &state.pool,
@@ -598,11 +697,18 @@ pub async fn update_transfer_policy_group(
         Some(serde_json::json!({
             "server_id": server_id,
             "group_id": group.id,
-            "zone_count": group.zone_ids.len(),
-            "applied": apply_result.as_ref().map(|r| serde_json::json!({"succeeded": r.succeeded, "failed": r.failed}))
+            "policy": policy_json(&group),
+            "zone_count": group.zone_ids.len()
         })),
     )
     .await;
+
+    let apply_result = if req.apply_immediately && !group.zone_ids.is_empty() {
+        let targets = group.zone_ids.clone();
+        Some(apply_and_audit(&state, &auth, client, group.clone(), targets).await?)
+    } else {
+        None
+    };
 
     Ok(Json(TransferPolicyGroupMutationResponse {
         group,
@@ -653,9 +759,16 @@ pub async fn apply_transfer_policy_group(
     let mut group = load_group_by_id(&state.pool, &server_id, &group_id).await?;
 
     let req = body.map(|b| b.0).unwrap_or_default();
+    check_zone_ids(&req.zone_ids)?;
     let requested_zones = clean_zone_ids(req.zone_ids);
 
     if req.add_to_group && !requested_zones.is_empty() {
+        let members: BTreeSet<&String> = group.zone_ids.iter().chain(&requested_zones).collect();
+        if members.len() > MAX_GROUP_ZONES {
+            return Err(AppError::BadRequest(format!(
+                "A group accepts at most {MAX_GROUP_ZONES} zones."
+            )));
+        }
         let now = Utc::now().to_rfc3339();
         for z in &requested_zones {
             sqlx::query!(
@@ -685,31 +798,7 @@ pub async fn apply_transfer_policy_group(
         ));
     }
 
-    let apply_res = apply_group_to_target_zones(&client, &group, &targets).await;
-
-    audit::record_event(
-        &state.pool,
-        Some(&auth.user.id),
-        Some(&auth.user.username),
-        "transfer_policy_group_applied",
-        if apply_res.failed == 0 {
-            "success"
-        } else {
-            "failure"
-        },
-        &auth.ip_address,
-        &auth.user_agent,
-        Some(&group.name),
-        Some(serde_json::json!({
-            "server_id": server_id,
-            "group_id": group.id,
-            "total": apply_res.total,
-            "succeeded": apply_res.succeeded,
-            "failed": apply_res.failed,
-            "zones": targets
-        })),
-    )
-    .await;
+    let apply_res = apply_and_audit(&state, &auth, client, group, targets).await?;
 
     Ok(Json(apply_res))
 }
@@ -720,17 +809,34 @@ pub async fn remove_zone_from_transfer_policy_group(
     Path((server_id, group_id, zone_id)): Path<(String, String, String)>,
 ) -> AppResult<Json<serde_json::Value>> {
     auth.require_role_at_least("operator")?;
-    let _ = load_group_by_id(&state.pool, &server_id, &group_id).await?;
+    let group = load_group_by_id(&state.pool, &server_id, &group_id).await?;
     let norm = normalize_zone_id(&zone_id);
 
-    sqlx::query!(
+    let removed = sqlx::query!(
         "DELETE FROM transfer_policy_group_zones WHERE group_id = ?1 AND (zone_id = ?2 OR zone_id = ?3)",
         group_id,
         zone_id,
         norm
     )
     .execute(&state.pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if removed == 0 {
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    }
+
+    audit::record_event(
+        &state.pool,
+        Some(&auth.user.id),
+        Some(&auth.user.username),
+        "transfer_policy_group_zone_removed",
+        "success",
+        &auth.ip_address,
+        &auth.user_agent,
+        Some(&group.name),
+        Some(serde_json::json!({ "server_id": server_id, "group_id": group_id, "zone_id": norm })),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }

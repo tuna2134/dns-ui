@@ -78,6 +78,7 @@ pub struct TransferDetailResponse {
 
 async fn resolve_target_and_tsig(
     state: &AppState,
+    auth: &AuthenticatedUser,
     server_id: Option<&str>,
     host_override: Option<&str>,
     port_override: Option<u16>,
@@ -88,16 +89,25 @@ async fn resolve_target_and_tsig(
         .filter(|s| !s.is_empty());
     let mut port = port_override;
     let mut pdns_client = None;
+    let mut custom_target = host.is_some() || port.is_some();
 
     if let Some(sid) = server_id.filter(|s| !s.trim().is_empty()) {
         let (dto, client) = resolve_pdns_client(state, sid).await?;
+        let configured_port = dto.dns_port as u16;
+        custom_target = host.as_deref().is_some_and(|h| h != dto.dns_host)
+            || port.is_some_and(|p| p != configured_port);
         if host.is_none() {
             host = Some(dto.dns_host);
         }
         if port.is_none() {
-            port = Some(dto.dns_port as u16);
+            port = Some(configured_port);
         }
         pdns_client = Some(client);
+    }
+
+    // A caller-chosen target turns the server into a network probe (SSRF / port scan).
+    if custom_target {
+        auth.require_role_at_least("operator")?;
     }
 
     let final_host = host.ok_or_else(|| {
@@ -109,12 +119,35 @@ async fn resolve_target_and_tsig(
 
     let tsig_cfg = if let Some(input) = tsig_input {
         if let Some(key_id) = input.pdns_key_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            // Same rank as reading the key directly (pdns::handlers::get_tsigkey).
+            auth.require_role_at_least("operator")?;
             let client = pdns_client.as_ref().ok_or_else(|| {
                 AppError::BadRequest(
                     "Select a PowerDNS server to use one of its TSIG keys.".to_string(),
                 )
             })?;
+            if custom_target {
+                return Err(AppError::BadRequest(
+                    "Stored TSIG keys can only be used with the selected server's own DNS host and port."
+                        .to_string(),
+                ));
+            }
             let key = client.get_tsigkey(key_id).await?;
+            audit::record_event(
+                &state.pool,
+                Some(&auth.user.id),
+                Some(&auth.user.username),
+                "tsigkey_used",
+                "success",
+                &auth.ip_address,
+                &auth.user_agent,
+                Some(&key.name),
+                Some(serde_json::json!({
+                    "algorithm": key.algorithm,
+                    "target": format!("{}:{}", final_host, final_port)
+                })),
+            )
+            .await;
             let secret = key.key.ok_or_else(|| {
                 AppError::BadRequest(
                     "Selected PowerDNS TSIG key did not include a secret.".to_string(),
@@ -172,6 +205,7 @@ pub async fn run_axfr(
 
     let (host, port, tsig_cfg) = resolve_target_and_tsig(
         &state,
+        &auth,
         req.server_id.as_deref(),
         req.host.as_deref(),
         req.port,
@@ -341,6 +375,7 @@ pub async fn run_ixfr(
 
     let (host, port, tsig_cfg) = resolve_target_and_tsig(
         &state,
+        &auth,
         req.server_id.as_deref(),
         req.host.as_deref(),
         req.port,
